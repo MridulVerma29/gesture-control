@@ -119,13 +119,6 @@ requirements.txt
 Files created at runtime and ignored by git: `hand_landmarker.task`, `gesture_settings.json`,
 `gesture_profiles.json`, `middle_template.json`, `gesture_video.html`, `gesture_message.html`.
 
-## The middle-finger easter egg
-
-When enabled, showing a middle finger plays a video fullscreen in Chrome or Edge and closes the
-window when the video ends. Put your video next to the script as `middle_video.mp4`, or pick any file
-in Settings. If the video is missing it shows a message instead. Turn it off with `4` in the preview
-or in Settings. It is a joke feature, so switch it off when you are screen sharing.
-
 ## Ideas for next steps
 
 - Volume and media gestures
