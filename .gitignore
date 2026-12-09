@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Downloaded / generated at runtime
+hand_landmarker.task
+gesture_settings.json
+gesture_profiles.json
+middle_template.json
+gesture_message.html
+gesture_video.html
+
+# Your own media (keep the demo GIF in assets/, but not personal videos)
+middle_video.*
+*.mp4
+!assets/*.mp4
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
