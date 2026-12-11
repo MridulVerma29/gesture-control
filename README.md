@@ -22,12 +22,34 @@ Built with Python, [MediaPipe](https://ai.google.dev/edge/mediapipe) hand landma
 | Thumbs up / thumbs down (hold) | Volume up / down, speeds up the longer you hold it |
 | Fist swept quickly left / right | Previous / next track |
 | Fist held for 1 s | Whatever the current app's profile says |
+| Thumb + pinky out (hold 1 s) | Lock / unlock every gesture |
+| Both hands make a frame (two L shapes facing each other) | Screenshot of the whole screen or just the framed area |
 | Middle finger | Easter egg: plays a video fullscreen (you choose the file) |
 
 **Per-app profiles.** The app notices which window is in front and applies that app's gesture
 map from `gesture_profiles.json`. For example, a swipe right skips 10 s on YouTube, goes to the next
 slide in a PowerPoint slideshow, skips a track in Spotify, and switches tabs in a normal browser tab.
 Edit the file while the app is running and the changes apply within a couple of seconds.
+
+**Left or right hand.** Everything works with either hand, and a hand shape you teach with one hand
+also works on the other. With both hands in view, "Main hand" in Settings (Auto, Right or Left) decides
+which one controls the mouse and gestures. Auto follows the hand held highest.
+
+**Lock.** Hold thumb + pinky out (other fingers folded) for one second to lock every gesture, so it
+cannot act while you type or talk. Do it again to unlock. You can also lock from the tray menu or
+with `l` in the preview.
+
+**Screenshot.** Make a frame with both hands, like the corners of a photo. Screenshots are saved to
+the folder set by `DEFAULT_SCREENSHOT_FOLDER` at the top of `gesture_control.py` (or a folder you
+pick in Settings), copied to the clipboard on Windows, and can cover the
+whole screen or only the area your hands frame.
+
+**On-screen feedback (Windows).** A small badge shows the gesture the app currently sees, how far a hold
+gesture has got (palm hold, lock, swipe, screenshot frame), what an action did ("Next tab"), the volume,
+and a red LOCKED label. A ring follows your cursor while you point: it shrinks while you drag, turns
+purple for a right click, and pulses on every click. Screenshots flash the screen. It never takes focus,
+lets mouse clicks pass through, and each part can be switched off in Settings. For the exact volume %
+(not just the change) install the optional `pycaw` package.
 
 **Runs in the system tray.** Turn tracking on or off (the camera is released when off), show or hide
 the preview, edit profiles, or open the Settings window with sliders for scroll speed, cursor
@@ -55,7 +77,9 @@ Add `--no-tray` to run with just the preview window (no tray icon or settings wi
 |---|---|
 | `q` | Quit |
 | `p` | Pause / resume gestures |
-| `1` `2` `3` `4` `5` | Toggle scroll, pointer, swipe, middle-finger easter egg, media gestures |
+| `1` to `6` | Toggle scroll, pointer, swipe, middle-finger easter egg, media gestures, screenshot |
+| `l` | Lock / unlock all gestures |
+| `o` | Show / hide the on-screen feedback |
 | `t` | Teach the middle-finger gesture your way |
 | `d` | Show finger numbers (debug) |
 
@@ -109,15 +133,22 @@ file if an app differs.
    you show it from the back of your hand.
 7. **Active window.** The foreground program and title are read through the Win32 API (program name
    only on macOS) and matched against the profiles.
+8. **Two hands.** The tracker follows up to two hands. One is the main hand (your choice, or the one held
+   highest); the other is only used for two-hand gestures. A frame is two L-shaped hands whose arms face
+   each other and line up like the sides of a rectangle, held for about half a second. The lock is a
+   thumb + pinky pose held for a second; while locked, nothing else acts.
 
 ## Platform notes
 
 - Developed and used on Windows. Active-window detection (per-app profiles) works best there.
 - macOS: gestures work, profiles match by program name only. Linux: gestures work, profiles are not
   matched to apps.
+- The on-screen feedback is drawn with tkinter and is Windows-only for now.
 - Scroll goes to the window under the mouse cursor, like a normal mouse wheel.
 - Volume, play / pause and track gestures send the keyboard media keys through PyAutoGUI. They are
   built for Windows; on macOS and Linux they depend on PyAutoGUI's media-key support.
+- Clipboard copy and the shutter sound for screenshots work on Windows; saving the file works wherever
+  PyAutoGUI can take a screenshot.
 - Works best with good, even lighting and your hand about an arm's length from the camera.
 
 ## Project layout
