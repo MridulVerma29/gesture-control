@@ -39,13 +39,20 @@ PER-APP PROFILES (gesture_profiles.json, created on first run, edit it any time 
   fist_swipe_left, fist_swipe_right.
   Window detection works on Windows (best), and by program name on macOS.
 
+ON-SCREEN FEEDBACK (Windows)
+  A small badge shows the gesture the app sees, how far along a hold gesture is (palm hold, lock,
+  swipe, screenshot frame), what an action did ("Next tab"), the volume, and a red LOCKED label.
+  A ring follows your cursor while you point: it shrinks while you drag, turns purple for a right
+  click, and pulses on every click. Screenshots flash the screen. All of it is click-through, never
+  takes focus, and can be switched off in Settings, from the tray menu, or with o in the preview.
+
 TRAY APP
   Runs in the system tray: toggle tracking (turns the camera off when disabled),
   show/hide the camera preview, open the Settings window (sliders), or quit.
   Settings are saved to gesture_settings.json next to this script.
 
 KEYS in the preview window
-  q = quit, p = pause/resume gestures, 1 = scroll, 2 = pointer, 3 = swipe, 4 = middle-finger easter egg, 5 = media gestures, 6 = screenshot (on/off), l = lock / unlock
+  q = quit, p = pause/resume gestures, 1 = scroll, 2 = pointer, 3 = swipe, 4 = middle-finger easter egg, 5 = media gestures, 6 = screenshot (on/off), l = lock / unlock, o = on-screen feedback
   t = teach the middle-finger gesture, d = show finger numbers (debug)
 
 Install:
@@ -179,6 +186,12 @@ class Settings:
     screenshot_folder: str = ""      # empty = DEFAULT_SCREENSHOT_FOLDER (near the top of the file)
     main_hand: str = "auto"          # "auto", "right" or "left": which hand controls things
     swap_hand_labels: bool = False   # tick if your camera reports left/right the wrong way round
+    overlay_enabled: bool = True     # on-screen feedback: badge, cursor ring, flashes (Windows)
+    overlay_badge: bool = True
+    overlay_ring: bool = True
+    overlay_flash: bool = True
+    overlay_position: str = "bottom"  # where the badge sits: "bottom" or "top"
+    overlay_opacity: float = 0.9
     enable_middle: bool = True       # middle-finger easter egg
     middle_action: str = "video"     # "video" (fullscreen) or "message"
     middle_video: str = "middle_video.mp4"   # file name next to this script, or a full path
@@ -924,6 +937,14 @@ class Tracker(threading.Thread):
         self.last_shot = -100.0
         self.last_seen = 0.0
         self.hand_labels = []
+        self.events = deque(maxlen=50)   # (kind, payload, time) for the on-screen feedback
+        self.last_status = ""
+        self.last_scrolling = False
+        self.hold_progress = 0.0         # how far along the current hold gesture is (0..1)
+        self.frame_progress = 0.0
+        self.pointer_until = 0.0         # the pointer was active until this time
+        self.volume_time = -10.0
+        self.volume_delta = 0
         self.primary_pos = None
         self.primary_time = 0.0
         self.suspend_until = 0.0     # gestures paused while the video is playing
@@ -971,6 +992,13 @@ class Tracker(threading.Thread):
         self.still_since = 0.0
         self.mid_hist.clear()
         self.fist_since = None
+        self.hold_progress = 0.0
+        self.swipe_progress = 0.0
+        self.pointer_until = 0.0
+
+    def emit(self, kind, payload=None):
+        """Tell the on-screen feedback that something happened."""
+        self.events.append((kind, payload, time.time()))
 
     def flash(self, text, now, secs=1.0):
         self.notice = (text, now + secs)
@@ -1233,6 +1261,8 @@ class Tracker(threading.Thread):
         frac = sum(1 for _, r in self.frame_hist if r) / n
         ready = (n >= 5 and self.frame_hist[-1][0] - self.frame_hist[0][0] >= FRAME_SPAN
                  and frac >= FRAME_FRAC)
+        self.frame_progress = (min(1.0, (self.frame_hist[-1][0] - self.frame_hist[0][0]) / FRAME_SPAN)
+                               if frac >= 0.5 and now < self.frame_until else 0.0)
         if ready and now - self.last_shot > SCREENSHOT_COOLDOWN and self.frame_corners is not None:
             self.last_shot = now
             self.frame_hist.clear()
@@ -1268,6 +1298,7 @@ class Tracker(threading.Thread):
             region = self.screen_region(corners, w, h) if s.screenshot_mode == "frame" else None
             img = pyautogui.screenshot(region=region) if region else pyautogui.screenshot()
             img.save(path)
+            self.emit("shot", region)
             threading.Thread(target=post_screenshot, args=(path, s.screenshot_clipboard), daemon=True).start()
             self.flash("Screenshot saved", now, 2.0)
             print(f"Screenshot saved: {path}")
@@ -1323,6 +1354,7 @@ class Tracker(threading.Thread):
                 status = f"Show your {self.s.main_hand} hand (Main hand setting)"
             if now - self.last_seen > LOST_GRACE:
                 self.on_hand_lost()
+        self.last_status, self.last_scrolling = status, scrolling
         return status, scrolling, draw
 
     def handle_hand(self, lm, w, h, now):
@@ -1407,6 +1439,17 @@ class Tracker(threading.Thread):
             self.last_pose, self.pose_since = pose, now
             self.hold_fired = False
 
+        # ---- progress of "hold" gestures, shown on the on-screen badge ----
+        prog = 0.0
+        if not self.hold_fired:
+            if pose == "palm" and self.action_for("palm_hold") is not None:
+                prog = (now - max(self.pose_since, self.still_since)) / PALM_HOLD
+            elif pose == "fist" and self.action_for("fist_hold") is not None:
+                prog = (now - self.pose_since) / FIST_HOLD
+            elif pose == "shaka" and s.enable_lock:
+                prog = (now - self.pose_since) / LOCK_HOLD
+        self.hold_progress = max(0.0, min(1.0, prog))
+
         # ---- lock / unlock: thumb + pinky held for a second (the only gesture that works while locked) ----
         if s.enable_lock and pose == "shaka" and not self.hold_fired and now - self.pose_since >= LOCK_HOLD:
             self.hold_fired = True                           # no toggling back while you keep holding it
@@ -1473,10 +1516,12 @@ class Tracker(threading.Thread):
                 return "Pointer disabled (press 2)", False
             if not right_pinch:
                 self.move_cursor(lm)
+            self.pointer_until = now + 0.3
             # left button: press on pinch, release when the pinch opens (drag supported)
             if left_pinch and not self.left_down:
                 pyautogui.mouseDown()
                 self.left_down = True
+                self.emit("click")
             elif not left_pinch and self.left_down:
                 pyautogui.mouseUp()
                 self.left_down = False
@@ -1486,6 +1531,7 @@ class Tracker(threading.Thread):
                 if now - self.last_right_click > RIGHT_CLICK_COOLDOWN:
                     pyautogui.click(button="right")
                     self.last_right_click = now
+                    self.emit("rclick")
                     self.flash("Right click", now)
             elif not right_pinch:
                 self.right_active = False
@@ -1546,6 +1592,11 @@ class Tracker(threading.Thread):
                         for _ in range(n):
                             self.send_keys(act["keys"])
                         self.last_thumb_tick = now
+                        if act["keys"][0] in ("volumeup", "volumedown"):     # for the volume display
+                            if now - self.volume_time > 1.5:
+                                self.volume_delta = 0
+                            self.volume_delta += (2 if act["keys"][0] == "volumeup" else -2) * n
+                            self.volume_time = now
                         self.flash(act["label"], now, 0.5)
 
         elif pose == "middle":
@@ -1704,6 +1755,8 @@ class Tracker(threading.Thread):
                         s.enable_media = not s.enable_media
                     elif key == ord("6"):
                         s.enable_screenshot = not s.enable_screenshot
+                    elif key == ord("o"):
+                        s.overlay_enabled = not s.overlay_enabled
                     elif key == ord("l"):
                         self.state.locked = not self.state.locked
                         self.release_buttons()
@@ -1883,6 +1936,14 @@ def build_settings_window(root, settings, state, profiles):
                ).grid(row=row[0], column=0, columnspan=3, sticky="w", pady=(2, 0))
     row[0] += 1
 
+    header("On-screen feedback (Windows)")
+    check("Show on-screen feedback", "overlay_enabled")
+    check("Gesture badge (gesture, hold progress, LOCKED, volume)", "overlay_badge")
+    check("Ring around the cursor + click animation", "overlay_ring")
+    check("Screen flash when a screenshot is taken", "overlay_flash")
+    radio("Badge position", "overlay_position", [("Bottom", "bottom"), ("Top", "top")], str)
+    slider("Opacity", "overlay_opacity", 0.3, 1.0)
+
     header("Per-app profiles")
     ttk.Label(frm, text="Apps seen recently").grid(row=row[0], column=0, sticky="w", padx=(0, 10))
     shown = []
@@ -1924,6 +1985,295 @@ def build_settings_window(root, settings, state, profiles):
     return win
 
 
+# ============================ On-screen feedback ============================
+OV_KEY = "#010203"                 # this colour is see-through (Windows colour key)
+OV_BG, OV_TEXT, OV_GRAY, OV_TRACK = "#202124", "#ffffff", "#9aa0a6", "#3c4043"
+OV_BLUE, OV_GREEN, OV_ORANGE = "#4fc3f7", "#66bb6a", "#ffa726"
+OV_RED, OV_PURPLE, OV_YELLOW = "#ef5350", "#ab47bc", "#ffd54f"
+IDLE_STATUSES = ("No hand detected", "Waiting for a gesture", "")
+
+
+def overlay_supported():
+    return sys.platform == "win32"
+
+
+def make_click_through(win):
+    """Windows: mouse clicks pass through this window, it never takes focus and stays out of
+    Alt+Tab. Returns True if that worked."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        win.update_idletasks()
+        hwnd = user32.GetParent(win.winfo_id()) or win.winfo_id()
+        style = user32.GetWindowLongW(hwnd, -20)                    # GWL_EXSTYLE
+        # LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE
+        user32.SetWindowLongW(hwnd, -20, style | 0x80000 | 0x20 | 0x80 | 0x08000000)
+        return bool(user32.GetWindowLongW(hwnd, -20) & 0x20)
+    except Exception:
+        return False
+
+
+_vol_iface = None
+
+
+def get_system_volume():
+    """Master volume 0-100, or None. Needs `pip install pycaw` (Windows only)."""
+    global _vol_iface
+    if sys.platform != "win32" or _vol_iface is False:
+        return None
+    try:
+        if _vol_iface is None:
+            from pycaw.pycaw import AudioUtilities
+            dev = AudioUtilities.GetSpeakers()
+            iface = getattr(dev, "EndpointVolume", None)
+            if iface is None:                                       # older pycaw
+                from ctypes import POINTER, cast
+                from comtypes import CLSCTX_ALL
+                from pycaw.pycaw import IAudioEndpointVolume
+                raw = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+                iface = cast(raw, POINTER(IAudioEndpointVolume))
+            _vol_iface = iface
+        return int(round(_vol_iface.GetMasterVolumeLevelScalar() * 100))
+    except Exception:
+        _vol_iface = False                                          # do not retry every frame
+        return None
+
+
+def rounded_rect(cv, x0, y0, x1, y1, r, **kw):
+    pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1,
+           x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
+    return cv.create_polygon(pts, smooth=True, **kw)
+
+
+class OverlayModel:
+    """Decides WHAT the on-screen feedback shows (no drawing here, so it can be tested)."""
+
+    def __init__(self, tracker, settings, state):
+        self.t, self.s, self.state = tracker, settings, state
+
+    def events(self):
+        out = []
+        while True:
+            try:
+                out.append(self.t.events.popleft())
+            except IndexError:
+                return out
+
+    def sub_text(self):
+        prof = self.t.current_profile()
+        return prof["name"] if prof else (self.t.app_name or "")
+
+    def volume(self, now):
+        t = self.t
+        if now - t.volume_time > 1.2:
+            return None
+        d = t.volume_delta
+        return {"delta": d, "title": f"Volume {'up' if d >= 0 else 'down'}  {d:+d}%"}
+
+    def badge(self, now):
+        """What the badge says right now, or None to hide it."""
+        t, s, st = self.t, self.s, self.state
+        if st.locked:
+            hint = "thumb + pinky for 1 s to unlock" if s.enable_lock else "unlock from the tray menu or key l"
+            return {"title": "LOCKED", "sub": hint, "color": OV_RED, "progress": t.hold_progress, "volume": None}
+        if st.paused:
+            return {"title": "Paused", "sub": "press p in the preview to resume", "color": OV_GRAY,
+                    "progress": 0.0, "volume": None}
+        vol = self.volume(now)
+        if vol is not None:
+            return {"title": vol["title"], "sub": "", "color": OV_ORANGE, "progress": 0.0, "volume": vol}
+        if now < t.notice[1] and t.notice[0]:
+            return {"title": t.notice[0], "sub": self.sub_text(), "color": OV_GREEN, "progress": 0.0, "volume": None}
+        if now - t.last_seen < 0.6 and t.last_status not in IDLE_STATUSES:
+            active = t.last_scrolling or t.left_down
+            prog = max(t.hold_progress, t.swipe_progress, t.frame_progress)
+            return {"title": t.last_status, "sub": self.sub_text(), "color": OV_ORANGE if active else OV_BLUE,
+                    "progress": prog, "volume": None}
+        return None
+
+    def ring(self, now):
+        """The cursor ring, or None to hide it."""
+        t, s = self.t, self.s
+        if not s.overlay_ring or self.state.locked or self.state.paused or now >= t.pointer_until:
+            return None
+        if t.left_down:
+            return {"state": "drag", "color": OV_ORANGE}
+        if t.right_active:
+            return {"state": "right", "color": OV_PURPLE}
+        return {"state": "move", "color": OV_BLUE}
+
+
+class Overlay:
+    """Draws the on-screen feedback with tkinter: a badge, a cursor ring and screen flashes. Runs in
+    the main (tkinter) thread and only reads what the tracker thread publishes."""
+    BW, BH, RS = 330, 72, 96
+
+    def __init__(self, root, tracker, settings, state):
+        import tkinter as tk
+        self.tk, self.root, self.s, self.state = tk, root, settings, state
+        self.model = OverlayModel(tracker, settings, state)
+        self.badge = self._make(self.BW, self.BH)
+        self.ring = self._make(self.RS, self.RS)
+        self.pulses = []
+        self.badge_key = self.ring_key = None
+        self.vol_cache = (0.0, None)
+        self.err_printed = False
+        self.root.after(100, self.tick)
+
+    # ---- windows ----
+    def _make(self, w, h):
+        tk = self.tk
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=OV_KEY)
+        try:
+            win.attributes("-transparentcolor", OV_KEY)
+        except tk.TclError:
+            pass
+        win.attributes("-alpha", 0.0)
+        win.geometry(f"{w}x{h}+0+0")
+        cv = tk.Canvas(win, width=w, height=h, bg=OV_KEY, highlightthickness=0, bd=0)
+        cv.pack()
+        win.update_idletasks()
+        ct = make_click_through(win)
+        if not ct:
+            win.withdraw()          # never leave an invisible window that could swallow clicks
+        return {"win": win, "cv": cv, "ct": ct, "shown": False, "w": w, "h": h, "pos": None, "alpha": None}
+
+    def _show(self, p):
+        if not p["shown"]:
+            if not p["ct"]:
+                p["win"].deiconify()
+            p["shown"] = True
+        if p["alpha"] != self.s.overlay_opacity:
+            p["win"].attributes("-alpha", self.s.overlay_opacity)
+            p["alpha"] = self.s.overlay_opacity
+
+    def _hide(self, p):
+        if not p["shown"]:
+            return
+        if p["ct"]:
+            p["win"].attributes("-alpha", 0.0)
+        else:
+            p["win"].withdraw()
+        p["shown"], p["alpha"] = False, None
+
+    def _move(self, p, x, y):
+        if p["pos"] != (x, y):
+            p["win"].geometry(f"+{x}+{y}")
+            p["pos"] = (x, y)
+
+    # ---- the loop ----
+    def tick(self):
+        delay = 33
+        try:
+            delay = self._tick()
+        except Exception as e:
+            if not self.err_printed:
+                print(f"On-screen feedback problem: {e}")
+                self.err_printed = True
+        self.root.after(delay, self.tick)
+
+    def _tick(self):
+        now, s = time.time(), self.s
+        events = self.model.events()                 # always take them, so they never pile up
+        if not (s.overlay_enabled and self.state.enabled):
+            self._hide(self.badge)
+            self._hide(self.ring)
+            self.badge_key = self.ring_key = None
+            return 200
+        for kind, payload, _t in events:
+            if kind == "shot" and s.overlay_flash:
+                self.flash_screen(payload)
+            elif kind in ("click", "rclick") and s.overlay_ring:
+                self.pulses.append((kind, now))
+        self.pulses = [(k, t0) for k, t0 in self.pulses if now - t0 < 0.28]
+        self._update_badge(now)
+        self._update_ring(now)
+        return 33
+
+    # ---- badge ----
+    def _update_badge(self, now):
+        s, p = self.s, self.badge
+        info = self.model.badge(now) if s.overlay_badge else None
+        if info is None:
+            self._hide(p)
+            self.badge_key = None
+            return
+        level = None
+        if info.get("volume") is not None:
+            if now - self.vol_cache[0] > 0.2:
+                self.vol_cache = (now, get_system_volume())
+            level = self.vol_cache[1]
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        self._move(p, (sw - p["w"]) // 2, 28 if s.overlay_position == "top" else sh - p["h"] - 110)
+        self._show(p)
+        key = (info["title"], info["sub"], info["color"], round(info["progress"], 2), level)
+        if key == self.badge_key:
+            return
+        self.badge_key = key
+        self._draw_badge(p, info, level)
+
+    def _draw_badge(self, p, info, level):
+        cv, W, H = p["cv"], p["w"], p["h"]
+        cv.delete("all")
+        rounded_rect(cv, 2, 2, W - 2, H - 2, 18, fill=OV_BG, outline="")
+        cv.create_oval(18, 18, 32, 32, fill=info["color"], outline="")
+        title = f"Volume  {level}%" if (info.get("volume") is not None and level is not None) else info["title"]
+        cv.create_text(44, 25, text=title[:36], anchor="w", fill=OV_TEXT, font=("Segoe UI", 12, "bold"))
+        if info.get("volume") is not None and level is not None:
+            cv.create_rectangle(18, 46, W - 18, 54, fill=OV_TRACK, outline="")
+            cv.create_rectangle(18, 46, 18 + (W - 36) * level / 100, 54, fill=OV_ORANGE, outline="")
+        elif info["sub"]:
+            cv.create_text(44, 48, text=info["sub"][:46], anchor="w", fill=OV_GRAY, font=("Segoe UI", 9))
+        if info["progress"] > 0.03:
+            cv.create_rectangle(18, H - 14, W - 18, H - 9, fill=OV_TRACK, outline="")
+            cv.create_rectangle(18, H - 14, 18 + (W - 36) * info["progress"], H - 9, fill=OV_YELLOW, outline="")
+
+    # ---- cursor ring ----
+    def _update_ring(self, now):
+        p, info = self.ring, self.model.ring(now)
+        if info is None and not self.pulses:
+            self._hide(p)
+            self.ring_key = None
+            return
+        px, py = self.root.winfo_pointerxy()
+        self._move(p, px - p["w"] // 2, py - p["h"] // 2)
+        self._show(p)
+        key = (info["state"] if info else None, tuple((k, int((now - t0) * 100)) for k, t0 in self.pulses))
+        if key == self.ring_key:
+            return
+        self.ring_key = key
+        cv, c = p["cv"], p["w"] // 2
+        cv.delete("all")
+        if info:
+            r = {"move": 24, "drag": 17, "right": 24}[info["state"]]
+            width = {"move": 3, "drag": 6, "right": 4}[info["state"]]
+            cv.create_oval(c - r, c - r, c + r, c + r, outline=info["color"], width=width)
+        for kind, t0 in self.pulses:
+            f = min(1.0, (now - t0) / 0.28)
+            r = 18 + 24 * f
+            cv.create_oval(c - r, c - r, c + r, c + r, outline=OV_GREEN if kind == "click" else OV_PURPLE,
+                           width=max(1, int(5 - 4 * f)))
+
+    # ---- screenshot flash ----
+    def flash_screen(self, region):
+        tk = self.tk
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        x, y, w, h = region if region else (0, 0, sw, sh)
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg="white")
+        win.attributes("-alpha", 0.35)
+        win.geometry(f"{w}x{h}+{x}+{y}")
+        win.update_idletasks()
+        make_click_through(win)
+        win.after(150, win.destroy)
+
+
 def run_with_tray(settings, state, tracker):
     import tkinter as tk
 
@@ -1933,6 +2283,12 @@ def run_with_tray(settings, state, tracker):
     cmds = queue.Queue()
     root = tk.Tk()
     root.withdraw()
+    overlay = None
+    if overlay_supported():
+        try:
+            overlay = Overlay(root, tracker, settings, state)
+        except Exception as e:
+            print(f"On-screen feedback unavailable: {e}")
 
     def toggle_tracking(icon, item):
         state.enabled = not state.enabled
@@ -1946,6 +2302,9 @@ def run_with_tray(settings, state, tracker):
         pystray.MenuItem("Show camera preview", toggle_preview, checked=lambda item: settings.show_preview),
         pystray.MenuItem("Lock gestures", lambda icon, item: setattr(state, "locked", not state.locked),
                          checked=lambda item: state.locked),
+        pystray.MenuItem("On-screen feedback",
+                         lambda icon, item: setattr(settings, "overlay_enabled", not settings.overlay_enabled),
+                         checked=lambda item: settings.overlay_enabled),
         pystray.MenuItem("Settings...", lambda icon, item: cmds.put("settings"), default=True),
         pystray.MenuItem("Edit app profiles...", lambda icon, item: open_in_editor(tracker.profiles.path)),
         pystray.MenuItem("Teach middle finger...", lambda icon, item: setattr(state, "teach_request", True)),
