@@ -1,0 +1,81 @@
+diff --git a/gesture_control.py b/gesture_control.py
+index c917abd..dbd4a8a 100644
+--- a/gesture_control.py
++++ b/gesture_control.py
+@@ -335,7 +335,11 @@ VIDEO_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Video</t
+ video{width:100%;height:100%;object-fit:contain}</style></head>
+ <body><video id="v" src="{{SRC}}" autoplay playsinline></video>
+ <script>var v=document.getElementById('v');v.play().catch(function(){});
+-v.addEventListener('ended',function(){window.close();});</script></body></html>"""
++v.addEventListener('ended',function(){
++  document.title='VIDEO_ENDED';           /* the app watches for this and shuts the window */
++  v.pause();v.removeAttribute('src');v.load();   /* no media session left for play/pause keys */
++  try{window.close();}catch(e){}
++});</script></body></html>"""
+ 
+ 
+ def find_chromium():
+@@ -832,6 +836,33 @@ class Tracker(threading.Thread):
+         sign = direction * (-1 if self.s.invert_scroll else 1)
+         pyautogui.scroll(sign * amount)
+ 
++    # ---- the fullscreen video ----
++    def stop_video(self, now):
++        """Make sure the video window is really gone (so its audio can never answer a later
++        play/pause key press) and start paying attention to the hand again."""
++        proc = self.video_proc
++        if proc is not None:
++            try:
++                if proc.poll() is None:
++                    kill_process_tree(proc)
++            except Exception:
++                pass
++        self.video_proc = None
++        self.suspend_until = 0.0
++        self.last_middle = now
++        self.middle_cooldown = 3.0
++        self.on_hand_lost()
++
++    def video_watch(self, now):
++        """Runs a few times a second, with or without a hand in view."""
++        proc = self.video_proc
++        if proc is None:
++            return
++        ended = "video_ended" in (self.app_title or "").lower()   # the page sets this title at the end
++        closed = now - self.video_started > VIDEO_HANDOFF_GRACE and proc.poll() is not None
++        if ended or closed or now >= self.suspend_until:
++            self.stop_video(now)
++
+     # ---- profiles & actions ----
+     def current_profile(self):
+         if not self.s.use_profiles:
+@@ -879,6 +910,7 @@ class Tracker(threading.Thread):
+         name, title, pid = get_active_window()
+         self.app_name, self.app_title = name, title
+         self.state.app_name, self.state.app_title = name, title
++        self.video_watch(now)
+         if name and title and pid != os.getpid():          # remember apps for the Settings list
+             others = [r for r in self.state.recent_apps if r[0] != name]
+             self.state.recent_apps = [(name, title)] + others[:7]
+@@ -992,11 +1024,7 @@ class Tracker(threading.Thread):
+                 self.release_buttons()
+                 return "Playing video...", False
+             # ...unless its window was closed (Alt+F4, or it ended): carry on straight away
+-            self.suspend_until = 0.0
+-            self.video_proc = None
+-            self.last_middle = now
+-            self.middle_cooldown = 3.0
+-            self.on_hand_lost()
++            self.stop_video(now)
+         if self.hand_since is None:
+             self.hand_since = now
+         exts = self.update_fingers(lm, w, h)
+@@ -1225,6 +1253,8 @@ class Tracker(threading.Thread):
+             self.state.quit = True
+         finally:
+             self.release_buttons()
++            if self.video_proc is not None:
++                self.stop_video(time.time())
+ 
+     def _run(self):
+         options = vision.HandLandmarkerOptions(

@@ -18,7 +18,10 @@ Built with Python, [MediaPipe](https://ai.google.dev/edge/mediapipe) hand landma
 | Three fingers up (held still) | Scroll down, speeds up the longer you hold it |
 | Open hand, quick sweep left / right | Previous / next tab (or slide, or back / forward) |
 | Open hand, quick sweep up / down | Whatever the current app's profile says |
-| Open hand held still, fist held | Whatever the current app's profile says |
+| Open hand held still | Play / pause |
+| Thumbs up / thumbs down (hold) | Volume up / down, speeds up the longer you hold it |
+| Fist swept quickly left / right | Previous / next track |
+| Fist held for 1 s | Whatever the current app's profile says |
 | Middle finger | Easter egg: plays a video fullscreen (you choose the file) |
 
 **Per-app profiles.** The app notices which window is in front and applies that app's gesture
@@ -52,7 +55,7 @@ Add `--no-tray` to run with just the preview window (no tray icon or settings wi
 |---|---|
 | `q` | Quit |
 | `p` | Pause / resume gestures |
-| `1` `2` `3` `4` | Toggle scroll, pointer, swipe, middle-finger easter egg |
+| `1` `2` `3` `4` `5` | Toggle scroll, pointer, swipe, middle-finger easter egg, media gestures |
 | `t` | Teach the middle-finger gesture your way |
 | `d` | Show finger numbers (debug) |
 
@@ -77,7 +80,9 @@ that app.
 ```
 
 Gestures you can map: `swipe_left`, `swipe_right`, `swipe_up`, `swipe_down`, `palm_hold`,
-`fist_hold`, `scroll_up`, `scroll_down`. In Settings you can also pick a recently used app from a
+`fist_hold`, `scroll_up`, `scroll_down`, `thumb_up`, `thumb_down`, `fist_swipe_left`,
+`fist_swipe_right`. Add `"ramp": true` to an action that repeats (like volume) to make it speed up
+while you hold the gesture. In Settings you can also pick a recently used app from a
 list and add a starter profile for it.
 
 The shipped profiles (YouTube, Netflix / Prime Video, browsers, PowerPoint, Spotify, Zoom, Teams,
@@ -92,13 +97,17 @@ file if an app differs.
    majority vote over the last few frames stop flicker.
 3. **Poses.** The finger states plus thumb pinch distances give the pose: pointer, two or three
    fingers, open palm, fist, middle finger.
-4. **Swipes.** A sliding window of the palm centre is checked for a fast, straight sweep. The return
+4. **Media gestures.** A thumbs up or down is a fist whose thumb points straight up or down; it
+   sends the system volume keys, faster the longer you hold. Palm hold sends play / pause, and a fist
+   swept sideways (only movement made while it was a fist counts) sends previous / next track.
+   Profiles can remap or switch off each of these.
+5. **Swipes.** A sliding window of the palm centre is checked for a fast, straight sweep. The return
    stroke after a swipe is ignored, so swiping right never triggers a left swipe.
-5. **Middle finger.** Judged over the last 0.4 s of frames, using either a rule (the middle finger is
+6. **Middle finger.** Judged over the last 0.4 s of frames, using either a rule (the middle finger is
    clearly straighter than the others) or a shape you teach with `t`. The taught shape is a
    position-, size- and rotation-independent signature of the 21 landmarks, so it also works when
    you show it from the back of your hand.
-6. **Active window.** The foreground program and title are read through the Win32 API (program name
+7. **Active window.** The foreground program and title are read through the Win32 API (program name
    only on macOS) and matched against the profiles.
 
 ## Platform notes
@@ -107,6 +116,8 @@ file if an app differs.
 - macOS: gestures work, profiles match by program name only. Linux: gestures work, profiles are not
   matched to apps.
 - Scroll goes to the window under the mouse cursor, like a normal mouse wheel.
+- Volume, play / pause and track gestures send the keyboard media keys through PyAutoGUI. They are
+  built for Windows; on macOS and Linux they depend on PyAutoGUI's media-key support.
 - Works best with good, even lighting and your hand about an arm's length from the camera.
 
 ## Project layout
@@ -119,9 +130,16 @@ requirements.txt
 Files created at runtime and ignored by git: `hand_landmarker.task`, `gesture_settings.json`,
 `gesture_profiles.json`, `middle_template.json`, `gesture_video.html`, `gesture_message.html`.
 
+## The middle-finger easter egg
+
+When enabled, showing a middle finger plays a video fullscreen in Chrome or Edge and closes the
+window when the video ends. Put your video next to the script as `middle_video.mp4`, or pick any file
+in Settings. If the video is missing it shows a message instead. Turn it off with `4` in the preview
+or in Settings. It is a joke feature, so switch it off when you are screen sharing.
+
 ## Ideas for next steps
 
-- Volume and media gestures
+- A volume dial (thumb-to-index distance)
 - Two-hand zoom and rotate
 - A trainer for fully custom gestures
 - Packaging as a single `.exe` with PyInstaller

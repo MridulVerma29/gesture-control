@@ -15,8 +15,16 @@ GESTURES (all with one hand, in front of the webcam)
                   or pick any file in Settings). If the video is missing it shows a big message.
                   Not recognised well? Press t in the preview (or Settings -> "Teach my middle
                   finger") and show it the way YOU show it: the app learns your hand shape.
-  Hold palm    open hand held still for 0.8 s          -> only if the current app's profile maps it
+  Hold palm    open hand held still for 0.8 s          -> play / pause the music or video
   Hold fist    fist held for 1 s                        -> only if the current app's profile maps it
+  Thumbs up / down  fist with the thumb straight up or down, held
+                                                       -> volume up / down (speeds up the longer you hold)
+  Fist sweep   fist moved quickly left or right        -> previous / next track
+  Lock         thumb + pinky out, other fingers folded, held 1 s -> locks / unlocks ALL gestures
+  Screenshot   both hands make a frame (two L shapes facing each other), held ~0.5 s
+                                                       -> saves a screenshot (whole screen or the framed area)
+  Either hand works. With both hands in view, 'Main hand' in Settings (or Auto = the hand held
+  highest) decides which one controls the mouse and gestures.
   Swipe up/down  open hand, quick sweep up or down      -> only if the current app's profile maps it
   Anything else does nothing.
 
@@ -27,7 +35,8 @@ PER-APP PROFILES (gesture_profiles.json, created on first run, edit it any time 
   track, in a normal browser tab it switches tabs. Gestures a profile does not mention fall back to
   the defaults. Set a gesture to null to switch it off in that app. Tray menu -> "Edit app profiles".
   Gestures you can map: swipe_left, swipe_right, swipe_up, swipe_down, palm_hold, fist_hold,
-  scroll_up (two fingers), scroll_down (three fingers).
+  scroll_up (two fingers), scroll_down (three fingers), thumb_up, thumb_down (held),
+  fist_swipe_left, fist_swipe_right.
   Window detection works on Windows (best), and by program name on macOS.
 
 TRAY APP
@@ -36,7 +45,7 @@ TRAY APP
   Settings are saved to gesture_settings.json next to this script.
 
 KEYS in the preview window
-  q = quit, p = pause/resume gestures, 1 = scroll, 2 = pointer, 3 = swipe, 4 = middle-finger easter egg (on/off)
+  q = quit, p = pause/resume gestures, 1 = scroll, 2 = pointer, 3 = swipe, 4 = middle-finger easter egg, 5 = media gestures, 6 = screenshot (on/off), l = lock / unlock
   t = teach the middle-finger gesture, d = show finger numbers (debug)
 
 Install:
@@ -93,8 +102,19 @@ SWIPE_QUIET = 0.5           # no scrolling right after a swipe
 MIDDLE_WINDOW = 0.4         # the middle finger is judged over the last 0.4 s of frames...
 MIDDLE_SPAN = 0.25          # ...it must have been seen for at least this long...
 MIDDLE_FRAC = 0.7           # ...in at least this share of those frames (tolerates flicker)
+VIDEO_PROFILE_NAME = "gesture_control_video_profile"   # browser profile folder used only for the video
 VIDEO_HANDOFF_GRACE = 3.0   # if the browser process ends sooner than this, it just handed over to
                             # an already-open window - then only the timer decides
+THUMB_MIN_LEN = 0.55        # thumb (knuckle to tip) at least this long, in palm lengths...
+THUMB_VERTICAL = 0.8        # ...and pointing mostly straight up or down
+THUMB_HOLD = 0.25           # a thumbs up/down must be held this long before it acts
+THUMB_MAX_RAMP = 3          # volume keys per tick grow by up to this many while you keep holding
+LOCK_HOLD = 1.0             # hold thumb + pinky this long to lock / unlock
+FRAME_WINDOW = 0.6          # the two-hand frame is judged over the last 0.6 s...
+FRAME_SPAN = 0.45           # ...it must have been held at least this long...
+FRAME_FRAC = 0.7            # ...in at least this share of those frames
+FRAME_MIN_SIZE = 0.18       # the two corners must be at least this far apart (share of frame diagonal)
+SCREENSHOT_COOLDOWN = 3.0
 TEACH_COUNTDOWN = 3.0       # seconds to get ready when teaching the gesture
 TEACH_SECONDS = 3.0         # seconds of recording
 TEACH_MIN_FRAMES = 20       # need at least this many frames with a hand
@@ -118,6 +138,10 @@ MODEL_PATH = os.path.join(HERE, "hand_landmarker.task")
 SETTINGS_PATH = os.path.join(HERE, "gesture_settings.json")
 PROFILES_PATH = os.path.join(HERE, "gesture_profiles.json")
 TEMPLATE_PATH = os.path.join(HERE, "middle_template.json")
+
+# Where screenshots are saved. Change this line to use another folder. A folder chosen in the
+# Settings window (or "screenshot_folder" in gesture_settings.json) overrides it.
+DEFAULT_SCREENSHOT_FOLDER = r"C:\Users\admin\OneDrive\Pictures\Screenshots 1"
 
 pyautogui.PAUSE = 0
 pyautogui.FAILSAFE = False
@@ -147,6 +171,14 @@ class Settings:
     enable_scroll: bool = True
     enable_pointer: bool = True
     enable_swipe: bool = True
+    enable_media: bool = True        # thumbs = volume, palm hold = play/pause, fist sweep = tracks
+    enable_lock: bool = True         # thumb + pinky pose locks / unlocks every gesture
+    enable_screenshot: bool = True   # both hands make a frame -> screenshot
+    screenshot_mode: str = "full"    # "full" screen, or "frame" = only the area your hands frame
+    screenshot_clipboard: bool = True
+    screenshot_folder: str = ""      # empty = DEFAULT_SCREENSHOT_FOLDER (near the top of the file)
+    main_hand: str = "auto"          # "auto", "right" or "left": which hand controls things
+    swap_hand_labels: bool = False   # tick if your camera reports left/right the wrong way round
     enable_middle: bool = True       # middle-finger easter egg
     middle_action: str = "video"     # "video" (fullscreen) or "message"
     middle_video: str = "middle_video.mp4"   # file name next to this script, or a full path
@@ -200,6 +232,7 @@ class RunState:
         self.recent_apps = []   # [(program, window title)], newest first
         self.teach_request = False
         self.forget_template = False
+        self.locked = False     # all gestures ignored (thumb + pinky, key l, or the tray menu)
 
 
 # ============================ Helpers ============================
@@ -281,6 +314,88 @@ def save_template(template):
         print(f"Could not save the learned gesture: {e}")
 
 
+def mirror_signature(sig):
+    """The same hand shape as seen on the other hand."""
+    return [(-a, b, c) for a, b, c in sig]
+
+
+def simple_fingers(lm, w, h):
+    """[index, middle, ring, pinky] up? (no memory - used for the second hand)"""
+    return [finger_ext(lm, mcp, tip, w, h) > (FINGER_UP + FINGER_DOWN) / 2 for mcp, tip in FINGER_IDS]
+
+
+def l_shape(lm, w, h):
+    """If the hand makes an 'L' (index finger and thumb out, the other fingers folded) return
+    (corner, index direction, thumb direction) in pixels, else None."""
+    i, m, r, p = simple_fingers(lm, w, h)
+    if not i or m or r or p:
+        return None
+    hs = max(dist(lm[0], lm[9], w, h), 1e-6)
+    if dist(lm[4], lm[5], w, h) < 0.7 * hs:                       # thumb must stick out
+        return None
+    ix, iy = (lm[8].x - lm[5].x) * w, (lm[8].y - lm[5].y) * h
+    tx, ty = (lm[4].x - lm[2].x) * w, (lm[4].y - lm[2].y) * h
+    ni, nt = math.hypot(ix, iy), math.hypot(tx, ty)
+    if ni < 1e-6 or nt < 1e-6:
+        return None
+    iv, tv = (ix / ni, iy / ni), (tx / nt, ty / nt)
+    if abs(iv[0] * tv[0] + iv[1] * tv[1]) > 0.6:                  # roughly a right angle
+        return None
+    return (lm[5].x * w, lm[5].y * h), iv, tv
+
+
+def frame_corners(hand_a, hand_b, w, h):
+    """Two L-shaped hands whose arms face each other like the corners of a photo frame.
+    Returns the two corner points (pixels) or None."""
+    a, b = l_shape(hand_a, w, h), l_shape(hand_b, w, h)
+    if a is None or b is None:
+        return None
+    (ca, ia, ta), (cb, ib, tb) = a, b
+    dx, dy = cb[0] - ca[0], cb[1] - ca[1]
+    d = math.hypot(dx, dy)
+    if d < FRAME_MIN_SIZE * math.hypot(w, h):
+        return None
+    ux, uy = dx / d, dy / d
+    toward = lambda v, sign: sign * (v[0] * ux + v[1] * uy) > 0.25
+    if not (toward(ia, 1) and toward(ta, 1) and toward(ib, -1) and toward(tb, -1)):
+        return None                                               # the L's must open towards each other
+    dot = lambda p, q: p[0] * q[0] + p[1] * q[1]
+    if not ((dot(ia, ib) < -0.6 and dot(ta, tb) < -0.6) or (dot(ia, tb) < -0.6 and dot(ta, ib) < -0.6)):
+        return None                                               # and be parallel to each other's edges
+    return ca, cb
+
+
+def screenshots_folder(settings):
+    return settings.screenshot_folder or DEFAULT_SCREENSHOT_FOLDER
+
+
+def copy_image_to_clipboard(path):
+    """Windows only: put the screenshot on the clipboard so you can paste it straight away."""
+    if sys.platform != "win32":
+        return False
+    safe = path.replace("'", "''")
+    script = ("Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+              f"$img = [System.Drawing.Image]::FromFile('{safe}'); "
+              "[System.Windows.Forms.Clipboard]::SetImage($img); $img.Dispose()")
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Sta", "-Command", script],
+                       capture_output=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return True
+    except Exception:
+        return False
+
+
+def post_screenshot(path, clipboard):
+    """Shutter sound + clipboard, off the main loop."""
+    try:
+        import winsound
+        winsound.Beep(1100, 60)
+    except Exception:
+        pass
+    if clipboard:
+        copy_image_to_clipboard(path)
+
+
 MESSAGE_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Hey!</title>
 <style>html,body{height:100%;margin:0}body{display:flex;align-items:center;justify-content:center;
 background:#111;color:#fff;font-family:Arial Black,Segoe UI,sans-serif}
@@ -326,7 +441,11 @@ VIDEO_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Video</t
 video{width:100%;height:100%;object-fit:contain}</style></head>
 <body><video id="v" src="{{SRC}}" autoplay playsinline></video>
 <script>var v=document.getElementById('v');v.play().catch(function(){});
-v.addEventListener('ended',function(){window.close();});</script></body></html>"""
+v.addEventListener('ended',function(){
+  document.title='VIDEO_ENDED';           /* the app watches for this and shuts the window */
+  v.pause();v.removeAttribute('src');v.load();   /* no media session left for play/pause keys */
+  try{window.close();}catch(e){}
+});</script></body></html>"""
 
 
 def find_chromium():
@@ -379,6 +498,37 @@ def kill_process_tree(proc):
         pass
 
 
+def stale_video_players_script():
+    """PowerShell that stops every browser process started for the video (found by its profile
+    folder name). The name is split so this command never matches itself, and the command uses
+    single quotes only, so Windows command-line quoting cannot mangle it."""
+    half = len(VIDEO_PROFILE_NAME) // 2
+    a, b = VIDEO_PROFILE_NAME[:half], VIDEO_PROFILE_NAME[half:]
+    return (f"$n = '{a}' + '{b}'; "
+            "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like ('*' + $n + '*') "
+            "-and $_.ProcessId -ne $PID } "
+            "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+
+
+def kill_stale_video_players():
+    """Close any leftover Chrome/Edge started for the video. A forgotten one can answer the
+    Play/Pause media key and start the video's audio again."""
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                            stale_video_players_script()],
+                           capture_output=True, timeout=10,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            subprocess.run(["pkill", "-f", VIDEO_PROFILE_NAME], capture_output=True, timeout=5)
+    except Exception:
+        pass
+
+
+def sweep_video_players_async():
+    threading.Thread(target=kill_stale_video_players, daemon=True).start()
+
+
 def play_video_fullscreen(video_path):
     """Play the video fullscreen with sound in its own Chrome/Edge window that closes itself
     when the video ends. Returns (video length in seconds or None, browser process or None)."""
@@ -390,10 +540,13 @@ def play_video_fullscreen(video_path):
     url = pathlib.Path(page).as_uri()
     browser = find_chromium()
     if browser:
-        profile = os.path.join(tempfile.gettempdir(), "gesture_control_video_profile")
+        profile = os.path.join(tempfile.gettempdir(), VIDEO_PROFILE_NAME)
         proc = subprocess.Popen([
             browser, "--kiosk", "--autoplay-policy=no-user-gesture-required",
-            f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", url])
+            f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+            "--disable-features=HardwareMediaKeyHandling",   # this window must not react to Play/Pause keys
+            "--disable-background-mode",                      # and must not keep running after it is closed
+            url])
         # backup: if the page could not close itself, close the window well after the video ended
         timer = threading.Timer((duration or 60.0) + 20.0, kill_process_tree, args=(proc,))
         timer.daemon = True
@@ -422,20 +575,24 @@ def run_middle_action(settings):
     return 2.0, None
 
 
-def draw_hand(frame, lm):
+def draw_hand(frame, lm, primary=True):
+    """The hand that controls things is drawn bright, the other hand dim."""
     h, w, _ = frame.shape
     pts = [(int(p.x * w), int(p.y * h)) for p in lm]
+    line, dot = ((255, 255, 255), (0, 120, 255)) if primary else ((150, 150, 150), (110, 110, 110))
     for a, b in HAND_CONNECTIONS:
-        cv2.line(frame, pts[a], pts[b], (255, 255, 255), 2)
+        cv2.line(frame, pts[a], pts[b], line, 2)
     for p in pts:
-        cv2.circle(frame, p, 4, (0, 120, 255), -1)
+        cv2.circle(frame, p, 4, dot, -1)
 
 
 # ============================ Active window + profiles ============================
 GESTURES = ("swipe_left", "swipe_right", "swipe_up", "swipe_down",
-            "palm_hold", "fist_hold", "scroll_up", "scroll_down")
+            "palm_hold", "fist_hold", "scroll_up", "scroll_down",
+            "thumb_up", "thumb_down", "fist_swipe_left", "fist_swipe_right")
 OPPOSITE = {"swipe_left": "swipe_right", "swipe_right": "swipe_left",
-            "swipe_up": "swipe_down", "swipe_down": "swipe_up"}
+            "swipe_up": "swipe_down", "swipe_down": "swipe_up",
+            "fist_swipe_left": "fist_swipe_right", "fist_swipe_right": "fist_swipe_left"}
 MISSING = object()   # "this profile does not mention that gesture"
 
 BROWSERS = ["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"]
@@ -585,11 +742,24 @@ def normalize_action(a):
         repeat = max(0.05, float(a.get("repeat", 0.25)))
     except (TypeError, ValueError):
         repeat = 0.25
-    return {"keys": keys, "label": str(a.get("label") or "+".join(keys)), "repeat": repeat}
+    return {"keys": keys, "label": str(a.get("label") or "+".join(keys)), "repeat": repeat,
+            "ramp": bool(a.get("ramp", False))}
+
+
+# Built-in media gestures (system-wide media keys). Profiles can override or switch them off.
+MEDIA_DEFAULTS = {
+    "thumb_up": {"keys": ["volumeup"], "label": "Volume up", "repeat": 0.12, "ramp": True},
+    "thumb_down": {"keys": ["volumedown"], "label": "Volume down", "repeat": 0.12, "ramp": True},
+    "palm_hold": {"keys": ["playpause"], "label": "Play / pause", "repeat": 0.25, "ramp": False},
+    "fist_swipe_right": {"keys": ["nexttrack"], "label": "Next track", "repeat": 0.25, "ramp": False},
+    "fist_swipe_left": {"keys": ["prevtrack"], "label": "Previous track", "repeat": 0.25, "ramp": False},
+}
 
 
 def default_action(gesture, settings):
     """What a gesture does when the current app's profile does not mention it."""
+    if gesture in MEDIA_DEFAULTS:
+        return dict(MEDIA_DEFAULTS[gesture]) if settings.enable_media else None
     if gesture not in ("swipe_left", "swipe_right"):
         return None
     table = {
@@ -694,6 +864,19 @@ class ProfileManager:
         return f"Added a starter profile for '{process}'. Edit the file to change its actions."
 
 
+def open_folder(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception as e:
+        print(f"Could not open the folder: {e}")
+
+
 def open_in_editor(path):
     try:
         if sys.platform == "win32":
@@ -732,6 +915,17 @@ class Tracker(threading.Thread):
         self.mid_score = None
         self.exts = [0.0, 0.0, 0.0, 0.0]
         self.debug = False
+        self.fist_since = None       # when the current fist started (for fist sweeps)
+        self.last_fist = -10.0
+        self.last_thumb_tick = 0.0
+        self.frame_hist = deque()    # (time, both hands are making a frame)
+        self.frame_corners = None
+        self.frame_until = 0.0
+        self.last_shot = -100.0
+        self.last_seen = 0.0
+        self.hand_labels = []
+        self.primary_pos = None
+        self.primary_time = 0.0
         self.suspend_until = 0.0     # gestures paused while the video is playing
         self.video_proc = None       # the browser process playing it (to notice when you close it)
         self.video_started = 0.0
@@ -776,6 +970,7 @@ class Tracker(threading.Thread):
         self.hold_fired = False
         self.still_since = 0.0
         self.mid_hist.clear()
+        self.fist_since = None
 
     def flash(self, text, now, secs=1.0):
         self.notice = (text, now + secs)
@@ -803,6 +998,35 @@ class Tracker(threading.Thread):
     def do_scroll(self, direction, amount):
         sign = direction * (-1 if self.s.invert_scroll else 1)
         pyautogui.scroll(sign * amount)
+
+    # ---- the fullscreen video ----
+    def stop_video(self, now):
+        """Make sure the video window is really gone (so its audio can never answer a later
+        play/pause key press) and start paying attention to the hand again."""
+        proc = self.video_proc
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    kill_process_tree(proc)
+            except Exception:
+                pass
+        self.video_proc = None
+        self.suspend_until = 0.0
+        self.last_middle = now
+        self.middle_cooldown = 3.0
+        self.on_hand_lost()
+        if proc is not None:
+            sweep_video_players_async()      # make sure no leftover browser process survives
+
+    def video_watch(self, now):
+        """Runs a few times a second, with or without a hand in view."""
+        proc = self.video_proc
+        if proc is None:
+            return
+        ended = "video_ended" in (self.app_title or "").lower()   # the page sets this title at the end
+        closed = now - self.video_started > VIDEO_HANDOFF_GRACE and proc.poll() is not None
+        if ended or closed or now >= self.suspend_until:
+            self.stop_video(now)
 
     # ---- profiles & actions ----
     def current_profile(self):
@@ -851,6 +1075,7 @@ class Tracker(threading.Thread):
         name, title, pid = get_active_window()
         self.app_name, self.app_title = name, title
         self.state.app_name, self.state.app_title = name, title
+        self.video_watch(now)
         if name and title and pid != os.getpid():          # remember apps for the Settings list
             others = [r for r in self.state.recent_apps if r[0] != name]
             self.state.recent_apps = [(name, title)] + others[:7]
@@ -867,6 +1092,17 @@ class Tracker(threading.Thread):
                 self.fstate[k] = True
         return exts
 
+    def thumb_direction(self, lm, w, h, hs):
+        """'thumb_up' / 'thumb_down' if the thumb sticks out straight up or down, else None."""
+        mcp, tip, idx = lm[2], lm[4], lm[5]
+        vx, vy = (tip.x - mcp.x) * w, (tip.y - mcp.y) * h
+        length = math.hypot(vx, vy)
+        if length < THUMB_MIN_LEN * hs or abs(vy) < THUMB_VERTICAL * length:
+            return None
+        if dist(tip, idx, w, h) < 0.6 * hs:                  # tucked against the fist
+            return None
+        return "thumb_up" if vy < 0 else "thumb_down"
+
     def middle_match(self, lm, w, h, exts):
         """Is this frame a middle finger? Either it looks like the shape you taught, or the middle
         finger is clearly straighter than the other three (works from the front or the back)."""
@@ -874,7 +1110,9 @@ class Tracker(threading.Thread):
         by_shape = False
         self.mid_score = None
         if self.template is not None:
-            self.mid_score = signature_distance(hand_signature(lm, w, h), self.template["signature"])
+            sig = hand_signature(lm, w, h)
+            self.mid_score = min(signature_distance(sig, self.template["signature"]),
+                                 signature_distance(mirror_signature(sig), self.template["signature"]))
             by_shape = self.mid_score < self.template["threshold"] and e_m >= 1.3
         by_rule = e_m >= 1.5 and e_m - max(e_i, e_r, e_p) >= 0.4
         return by_shape or by_rule
@@ -906,10 +1144,12 @@ class Tracker(threading.Thread):
             print(f"Learned your middle finger from {self.template['samples']} frames.")
         return None
 
-    def check_swipe(self, now):
+    def check_swipe(self, now, fist=False):
         """Look at the last ~0.6 s of palm movement. Returns progress 0..1 and runs the
         swipe action of the current app when a fast, straight sweep is complete."""
         pts = list(self.hist)
+        if fist:                       # only the movement made while the hand was a fist
+            pts = [q for q in pts if self.fist_since is not None and q[0] >= self.fist_since]
         if len(pts) < 3 or now - self.last_swipe < SWIPE_COOLDOWN:
             return 0.0
         last = pts[-1]
@@ -918,8 +1158,9 @@ class Tracker(threading.Thread):
         for q in pts[:-1]:
             dx, dy, dt = last[1] - q[1], last[2] - q[2], last[0] - q[0]
             if abs(dy) <= 0.6 * abs(dx):                      # mostly sideways
-                mag, name = abs(dx), ("swipe_right" if dx > 0 else "swipe_left")
-            elif abs(dx) <= 0.6 * abs(dy) and vertical_ok:    # mostly up/down (y grows downwards)
+                prefix = "fist_swipe_" if fist else "swipe_"
+                mag, name = abs(dx), prefix + ("right" if dx > 0 else "left")
+            elif abs(dx) <= 0.6 * abs(dy) and vertical_ok and not fist:   # up/down (y grows downwards)
                 mag, name = abs(dy), ("swipe_down" if dy > 0 else "swipe_up")
             else:
                 continue
@@ -939,6 +1180,151 @@ class Tracker(threading.Thread):
             return 1.0
         return progress
 
+    # ---- which hand, two hands, screenshot ----
+    @staticmethod
+    def palm_center(lm):
+        return (sum(lm[k].x for k in (0, 5, 9, 13, 17)) / 5, sum(lm[k].y for k in (0, 5, 9, 13, 17)) / 5)
+
+    def pick_primary(self, result, now):
+        """Which of the visible hands controls things? Returns (index or None, labels)."""
+        hands = list(result.hand_landmarks or [])
+        labels = []
+        for k in range(len(hands)):
+            label = "?"
+            try:
+                label = result.handedness[k][0].category_name
+            except Exception:
+                pass
+            if self.s.swap_hand_labels and label in ("Left", "Right"):
+                label = "Left" if label == "Right" else "Right"
+            labels.append(label)
+        if not hands:
+            return None, labels
+        want = (self.s.main_hand or "auto").lower()
+        if want in ("left", "right"):
+            for k, label in enumerate(labels):
+                if label.lower() == want:
+                    self.primary_pos, self.primary_time = self.palm_center(hands[k]), now
+                    return k, labels
+            return None, labels                       # the chosen hand is not in view
+        centers = [self.palm_center(lm) for lm in hands]
+        idx = min(range(len(hands)), key=lambda k: centers[k][1])           # the hand held highest
+        if self.primary_pos is not None and now - self.primary_time < 0.6:   # keep following the same hand
+            near = min(range(len(hands)), key=lambda k: math.hypot(
+                centers[k][0] - self.primary_pos[0], centers[k][1] - self.primary_pos[1]))
+            if math.hypot(centers[near][0] - self.primary_pos[0], centers[near][1] - self.primary_pos[1]) < 0.25:
+                idx = near
+        self.primary_pos, self.primary_time = centers[idx], now
+        return idx, labels
+
+    def check_frame(self, hands, w, h, now):
+        """Both hands making a frame -> screenshot. Returns a status text while framing, else None."""
+        raw, corners = False, None
+        if self.s.enable_screenshot and len(hands) >= 2:
+            corners = frame_corners(hands[0], hands[1], w, h)
+            raw = corners is not None
+        self.frame_hist.append((now, raw))
+        while self.frame_hist and now - self.frame_hist[0][0] > FRAME_WINDOW:
+            self.frame_hist.popleft()
+        if raw:
+            self.frame_corners = corners
+            self.frame_until = now + 0.3
+        n = len(self.frame_hist)
+        frac = sum(1 for _, r in self.frame_hist if r) / n
+        ready = (n >= 5 and self.frame_hist[-1][0] - self.frame_hist[0][0] >= FRAME_SPAN
+                 and frac >= FRAME_FRAC)
+        if ready and now - self.last_shot > SCREENSHOT_COOLDOWN and self.frame_corners is not None:
+            self.last_shot = now
+            self.frame_hist.clear()
+            self.take_screenshot(now, self.frame_corners, w, h)
+        if now < self.frame_until:                    # hands are busy framing: no pointer / clicks
+            return "Frame - hold still..." if now - self.last_shot > SCREENSHOT_COOLDOWN else "Screenshot taken"
+        return None
+
+    def screen_region(self, corners, w, h):
+        """The part of the screen your framed hands cover (same mapping as the air mouse)."""
+        mg = self.s.pointer_margin
+        span = max(0.1, 1 - 2 * mg)
+
+        def to_screen(px, py):
+            nx = min(1.0, max(0.0, (px / w - mg) / span))
+            ny = min(1.0, max(0.0, (py / h - mg) / span))
+            return nx * (self.sw - 1), ny * (self.sh - 1)
+
+        (ax, ay), (bx, by) = corners
+        x0, y0 = to_screen(min(ax, bx), min(ay, by))
+        x1, y1 = to_screen(max(ax, bx), max(ay, by))
+        width, height = int(x1 - x0), int(y1 - y0)
+        if width < 80 or height < 80:
+            return None
+        return (int(x0), int(y0), width, height)
+
+    def take_screenshot(self, now, corners, w, h):
+        s = self.s
+        try:
+            folder = screenshots_folder(s)
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, time.strftime("screenshot_%Y%m%d_%H%M%S.png"))
+            region = self.screen_region(corners, w, h) if s.screenshot_mode == "frame" else None
+            img = pyautogui.screenshot(region=region) if region else pyautogui.screenshot()
+            img.save(path)
+            threading.Thread(target=post_screenshot, args=(path, s.screenshot_clipboard), daemon=True).start()
+            self.flash("Screenshot saved", now, 2.0)
+            print(f"Screenshot saved: {path}")
+        except Exception as e:
+            print(f"Could not take the screenshot: {e}")
+            self.flash("Screenshot failed (see terminal)", now, 3.0)
+
+    def process(self, result, w, h, now):
+        """One camera frame of hand results -> (status text, is_scrolling, [(landmarks, is_main_hand)])."""
+        if self.state.forget_template:
+            self.state.forget_template = False
+            self.template = None
+            try:
+                os.remove(TEMPLATE_PATH)
+            except OSError:
+                pass
+            self.flash("Forgot the taught gesture", now, 2.0)
+        if self.state.teach_request:
+            self.state.teach_request = False
+            self.s.show_preview = True               # you need to see the countdown
+            self.start_teach(now)
+        hands = list(result.hand_landmarks or [])
+        idx, self.hand_labels = self.pick_primary(result, now)
+        primary = hands[idx] if idx is not None else None
+        teach_msg = self.teach_step(now, primary, w, h)
+        frame_msg = None
+        if not self.state.paused and not self.state.locked and teach_msg is None:
+            frame_msg = self.check_frame(hands, w, h, now)
+        else:
+            self.frame_hist.clear()
+        draw = [(lm, k == idx) for k, lm in enumerate(hands)]
+
+        status, scrolling = "No hand detected", False
+        if primary is not None:
+            self.last_seen = now
+            if self.state.paused:
+                status = "PAUSED (press p)"
+                self.on_hand_lost()
+            elif teach_msg is not None:
+                status = teach_msg
+                self.release_buttons()
+            elif frame_msg is not None:
+                status = frame_msg
+                self.release_buttons()
+            else:
+                status, scrolling = self.handle_hand(primary, w, h, now)
+        else:
+            if self.state.paused:
+                status = "PAUSED (press p)"
+            elif teach_msg is not None:
+                status = teach_msg
+            elif hands and (self.s.main_hand or "auto").lower() in ("left", "right"):
+                status = f"Show your {self.s.main_hand} hand (Main hand setting)"
+            if now - self.last_seen > LOST_GRACE:
+                self.on_hand_lost()
+        return status, scrolling, draw
+
     def handle_hand(self, lm, w, h, now):
         """Returns (status text, is_scrolling)."""
         s = self.s
@@ -950,11 +1336,7 @@ class Tracker(threading.Thread):
                 self.release_buttons()
                 return "Playing video...", False
             # ...unless its window was closed (Alt+F4, or it ended): carry on straight away
-            self.suspend_until = 0.0
-            self.video_proc = None
-            self.last_middle = now
-            self.middle_cooldown = 3.0
-            self.on_hand_lost()
+            self.stop_video(now)
         if self.hand_since is None:
             self.hand_since = now
         exts = self.update_fingers(lm, w, h)
@@ -968,6 +1350,8 @@ class Tracker(threading.Thread):
         self.exts = exts
         mid_raw = self.middle_match(lm, w, h, exts)
         hs = max(dist(lm[0], lm[9], w, h), 1e-6)         # palm length in pixels
+        thumb_pose = self.thumb_direction(lm, w, h, hs)
+        thumb_out = dist(lm[4], lm[5], w, h) > 0.8 * hs      # thumb sticking out to the side
         d_ii = dist(lm[4], lm[8], w, h) / hs             # thumb-index tip gap
         d_im = dist(lm[4], lm[12], w, h) / hs            # thumb-middle tip gap
         reach_i = dist(lm[8], lm[0], w, h) / hs
@@ -997,7 +1381,9 @@ class Tracker(threading.Thread):
         elif m and not i and not r and not p:
             pose = "middle"
         elif not (i or m or r or p):
-            pose = "fist"
+            pose = thumb_pose or "fist"
+        elif p and not (i or m or r) and thumb_out:
+            pose = "shaka"                                   # thumb + pinky: lock / unlock
         else:
             pose = "other"
         # use the majority pose of the last few frames, so one bad frame changes nothing
@@ -1021,13 +1407,31 @@ class Tracker(threading.Thread):
             self.last_pose, self.pose_since = pose, now
             self.hold_fired = False
 
+        # ---- lock / unlock: thumb + pinky held for a second (the only gesture that works while locked) ----
+        if s.enable_lock and pose == "shaka" and not self.hold_fired and now - self.pose_since >= LOCK_HOLD:
+            self.hold_fired = True                           # no toggling back while you keep holding it
+            self.state.locked = not self.state.locked
+            self.release_buttons()
+            self.hist.clear()
+            self.hold_start = None
+            self.flash("Gestures LOCKED" if self.state.locked else "Gestures UNLOCKED", now, 2.0)
+        if self.state.locked:
+            self.release_buttons()
+            return ("LOCKED - hold thumb + pinky to unlock" if s.enable_lock
+                    else "LOCKED - unlock from the tray menu or press l"), False
+
         # ---- palm movement history (used for swipes) ----
         px = sum(lm[k].x for k in (0, 5, 9, 13, 17)) / 5
         py = sum(lm[k].y for k in (0, 5, 9, 13, 17)) / 5
         self.hist.append((now, px, py))
         while self.hist and now - self.hist[0][0] > SWIPE_WINDOW:
             self.hist.popleft()
-        if sum(up) >= 3:                      # open hand; a flickering finger is tolerated
+        if not (i or m or r or p):            # all four fingers folded: a fist (thumb free)
+            self.open_until = 0.0
+            if self.fist_since is None or now - self.last_fist > 0.2:
+                self.fist_since = now
+            self.last_fist = now
+        elif sum(up) >= 3:                    # open hand; a flickering finger is tolerated
             self.open_until = now + SWIPE_OPEN_GRACE
         recent = [q for q in self.hist if now - q[0] <= 0.25]
         hspeed = mspeed = 0.0
@@ -1041,6 +1445,8 @@ class Tracker(threading.Thread):
         self.swipe_progress = 0.0
         if s.enable_swipe and now <= self.open_until:
             self.swipe_progress = self.check_swipe(now)
+        elif s.enable_swipe and now - self.last_fist <= SWIPE_OPEN_GRACE:
+            self.swipe_progress = self.check_swipe(now, fist=True)
         just_swiped = now - self.last_swipe < SWIPE_QUIET
 
         # ---- hold gestures: they do something only if this app's profile maps them ----
@@ -1121,6 +1527,27 @@ class Tracker(threading.Thread):
                 self.do_scroll(direction, speed)
                 self.last_tick = now
 
+        elif pose in ("thumb_up", "thumb_down"):
+            found = self.lookup(pose)
+            act = default_action(pose, s) if found is MISSING else found
+            if act is None:
+                status = "Thumb gesture is off here"
+            else:
+                held = now - self.pose_since
+                status = act["label"]
+                # the thumb must be up/down in THIS frame too, so the volume stops the moment you drop it
+                still_thumb = thumb_pose == pose and not (i or m or r or p)
+                if held >= THUMB_HOLD and still_thumb:
+                    scrolling = True
+                    if now - self.last_thumb_tick >= act["repeat"]:
+                        n = 1
+                        if act.get("ramp"):                 # hold longer -> faster
+                            n += min(THUMB_MAX_RAMP, int((held - THUMB_HOLD) / 1.0))
+                        for _ in range(n):
+                            self.send_keys(act["keys"])
+                        self.last_thumb_tick = now
+                        self.flash(act["label"], now, 0.5)
+
         elif pose == "middle":
             if not s.enable_middle:
                 return "Middle finger (fun feature off, press 4)", False
@@ -1147,6 +1574,8 @@ class Tracker(threading.Thread):
     # ---- main loop ----
     def run(self):
         try:
+            if os.path.isdir(os.path.join(tempfile.gettempdir(), VIDEO_PROFILE_NAME)):
+                sweep_video_players_async()  # clear leftovers from an earlier run
             self._run()
         except Exception:
             traceback.print_exc()
@@ -1154,12 +1583,14 @@ class Tracker(threading.Thread):
             self.state.quit = True
         finally:
             self.release_buttons()
+            if self.video_proc is not None:
+                self.stop_video(time.time())
 
     def _run(self):
         options = vision.HandLandmarkerOptions(
             base_options=mp_python.BaseOptions(model_asset_path=MODEL_PATH),
             running_mode=vision.RunningMode.VIDEO,
-            num_hands=1,
+            num_hands=2,
             min_hand_detection_confidence=0.6,
             min_hand_presence_confidence=0.5,
             min_tracking_confidence=0.5,
@@ -1167,9 +1598,8 @@ class Tracker(threading.Thread):
         landmarker = vision.HandLandmarker.create_from_options(options)
         cap = None
         window_open = False
-        last_seen = 0.0
         start = time.time()
-        title = "Gesture Control  (q quit, p pause, 1/2/3/4 toggle, t teach, d debug)"
+        title = "Gesture Control  (q quit, p pause, l lock, 1-6 toggle, t teach, d debug)"
 
         try:
             while not self.state.quit:
@@ -1208,41 +1638,16 @@ class Tracker(threading.Thread):
                 now = time.time()
                 self.poll_app(now)
 
-                if self.state.forget_template:
-                    self.state.forget_template = False
-                    self.template = None
-                    try:
-                        os.remove(TEMPLATE_PATH)
-                    except OSError:
-                        pass
-                    self.flash("Forgot the taught gesture", now, 2.0)
-                if self.state.teach_request:
-                    self.state.teach_request = False
-                    self.s.show_preview = True           # you need to see the countdown
-                    self.start_teach(now)
-                hand_lm = result.hand_landmarks[0] if result.hand_landmarks else None
-                teach_msg = self.teach_step(now, hand_lm, w, h)
-
-                status, scrolling = "No hand detected", False
-                if hand_lm is not None:
-                    lm = hand_lm
-                    last_seen = now
-                    draw_hand(frame, lm)
-                    if self.state.paused:
-                        status = "PAUSED (press p)"
-                        self.on_hand_lost()
-                    elif teach_msg is not None:
-                        status = teach_msg
-                        self.release_buttons()
-                    else:
-                        status, scrolling = self.handle_hand(lm, w, h, now)
-                else:
-                    if self.state.paused:
-                        status = "PAUSED (press p)"
-                    elif teach_msg is not None:
-                        status = teach_msg
-                    if now - last_seen > LOST_GRACE:
-                        self.on_hand_lost()
+                status, scrolling, draw = self.process(result, w, h, now)
+                for k, (hand_lm, is_primary) in enumerate(draw):
+                    draw_hand(frame, hand_lm, is_primary)
+                    if self.debug and k < len(self.hand_labels):
+                        wr = hand_lm[0]
+                        cv2.putText(frame, self.hand_labels[k], (int(wr.x * w), int(wr.y * h) + 22),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+                if now < self.frame_until and self.frame_corners is not None:
+                    (ax, ay), (bx, by) = self.frame_corners
+                    cv2.rectangle(frame, (int(ax), int(ay)), (int(bx), int(by)), (255, 255, 0), 2)
 
                 if self.s.show_preview:
                     s = self.s
@@ -1255,8 +1660,10 @@ class Tracker(threading.Thread):
                     flags = (f"pose={self.pose}  [1]scroll {'ON' if s.enable_scroll else 'off'}  "
                              f"[2]pointer {'ON' if s.enable_pointer else 'off'}  "
                              f"[3]swipe {'ON' if s.enable_swipe else 'off'}  "
-                             f"[4]fun {'ON' if s.enable_middle else 'off'}")
-                    cv2.putText(frame, flags, (10, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+                             f"[4]fun {'ON' if s.enable_middle else 'off'}  "
+                             f"[5]media {'ON' if s.enable_media else 'off'}  "
+                             f"[6]shot {'ON' if s.enable_screenshot else 'off'}")
+                    cv2.putText(frame, flags, (10, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
                     prof = self.current_profile()
                     cv2.putText(frame, f"app: {self.app_name or '?'}   profile: {prof['name'] if prof else 'default'}",
                                 (10, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 255, 200), 1)
@@ -1275,6 +1682,8 @@ class Tracker(threading.Thread):
                     if now < self.notice[1]:
                         cv2.putText(frame, self.notice[0], (10, h - 20),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
+                    if self.state.locked:
+                        cv2.putText(frame, "LOCKED", (w - 190, 42), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 255), 3)
                     cv2.imshow(title, frame)
                     window_open = True
                     key = cv2.waitKey(1) & 0xFF
@@ -1291,6 +1700,13 @@ class Tracker(threading.Thread):
                         s.enable_swipe = not s.enable_swipe
                     elif key == ord("4"):
                         s.enable_middle = not s.enable_middle
+                    elif key == ord("5"):
+                        s.enable_media = not s.enable_media
+                    elif key == ord("6"):
+                        s.enable_screenshot = not s.enable_screenshot
+                    elif key == ord("l"):
+                        self.state.locked = not self.state.locked
+                        self.release_buttons()
                     elif key == ord("t"):
                         self.state.teach_request = True
                     elif key == ord("d"):
@@ -1372,6 +1788,7 @@ def build_settings_window(root, settings, state, profiles):
     check("Scroll gestures (two / three fingers)", "enable_scroll")
     check("Air mouse + pinch clicks", "enable_pointer")
     check("Swipe gestures (open palm)", "enable_swipe")
+    check("Media gestures (thumbs = volume, palm hold = play/pause, fist sweep = tracks)", "enable_media")
     check("Middle-finger easter egg", "enable_middle")
     check("Show camera preview window", "show_preview")
     check("Per-app profiles (different actions per app)", "use_profiles")
@@ -1441,6 +1858,31 @@ def build_settings_window(root, settings, state, profiles):
     radio("Default swipe does", "swipe_action",
           [("Next/prev tab", "tabs"), ("Slides", "slides"), ("Back/forward", "history")], str)
 
+    header("Hands, lock and screenshot")
+    radio("Main hand", "main_hand", [("Auto (highest)", "auto"), ("Right", "right"), ("Left", "left")], str)
+    check("Left / right look swapped (tick if the main hand is wrong)", "swap_hand_labels")
+    check("Lock gestures with thumb + pinky (hold 1 s)", "enable_lock")
+    check("Screenshot when both hands make a frame", "enable_screenshot")
+    radio("Screenshot of", "screenshot_mode", [("Whole screen", "full"), ("Framed area", "frame")], str)
+    check("Also copy the screenshot to the clipboard", "screenshot_clipboard")
+    ttk.Label(frm, text="Screenshot folder").grid(row=row[0], column=0, sticky="w", padx=(0, 10))
+    shot_var = tk.StringVar(value=screenshots_folder(settings))
+    shot_var.trace_add("write", lambda *_: setattr(settings, "screenshot_folder", shot_var.get().strip()))
+    ttk.Entry(frm, textvariable=shot_var, width=28).grid(row=row[0], column=1, sticky="w")
+
+    def browse_folder():
+        from tkinter import filedialog
+        d = filedialog.askdirectory(title="Where should screenshots be saved?",
+                                    initialdir=screenshots_folder(settings))
+        if d:
+            shot_var.set(os.path.normpath(d))
+
+    ttk.Button(frm, text="Browse...", command=browse_folder).grid(row=row[0], column=2, padx=(6, 0))
+    row[0] += 1
+    ttk.Button(frm, text="Open screenshots folder", command=lambda: open_folder(screenshots_folder(settings))
+               ).grid(row=row[0], column=0, columnspan=3, sticky="w", pady=(2, 0))
+    row[0] += 1
+
     header("Per-app profiles")
     ttk.Label(frm, text="Apps seen recently").grid(row=row[0], column=0, sticky="w", padx=(0, 10))
     shown = []
@@ -1502,6 +1944,8 @@ def run_with_tray(settings, state, tracker):
     menu = pystray.Menu(
         pystray.MenuItem("Tracking (camera on)", toggle_tracking, checked=lambda item: state.enabled),
         pystray.MenuItem("Show camera preview", toggle_preview, checked=lambda item: settings.show_preview),
+        pystray.MenuItem("Lock gestures", lambda icon, item: setattr(state, "locked", not state.locked),
+                         checked=lambda item: state.locked),
         pystray.MenuItem("Settings...", lambda icon, item: cmds.put("settings"), default=True),
         pystray.MenuItem("Edit app profiles...", lambda icon, item: open_in_editor(tracker.profiles.path)),
         pystray.MenuItem("Teach middle finger...", lambda icon, item: setattr(state, "teach_request", True)),
